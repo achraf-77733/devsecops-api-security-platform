@@ -1,0 +1,334 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ═══════════════════════════════════════════════════════════
+  # JOB 1 — Tests + SCA
+  # ═══════════════════════════════════════════════════════════
+  test-sast-sca:
+    name: Tests + Trivy scan dépendances (sans Sonar)
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root
+          MYSQL_DATABASE: cmr_db
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_root"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      SPRING_DATASOURCE_URL: jdbc:mysql://127.0.0.1:3306/cmr_db
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: ci_root
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+
+      - name: Make mvnw executable
+        run: chmod +x mvnw
+
+      # ── Compile + tests + JaCoCo ──
+      - name: Build + tests + coverage
+        run: ./mvnw -B clean verify
+
+      - name: Prepare reports directory
+        run: mkdir -p reports
+
+      # ✅ Upload JaCoCo XML
+      - name: Upload JaCoCo report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/jacoco.xml
+          if-no-files-found: warn
+          retention-days: 30
+
+      # ── Trivy scan dépendances ──
+      - name: SCA - Trivy scan dépendances
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          trivy-config: ''
+          format: 'table'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+          output: 'reports/trivy-deps-report.txt'
+
+      - name: Upload rapport Trivy dépendances
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-deps-report
+          path: reports/trivy-deps-report.txt
+          retention-days: 30
+
+  # ═══════════════════════════════════════════════════════════
+  # JOB 2 — SonarQube Analysis + Quality Gate (self-hosted)
+  # ═══════════════════════════════════════════════════════════
+  sonarqube-analysis:
+    name: SonarQube Analysis + Quality Gate (Windows self-hosted)
+    runs-on: [self-hosted, windows]
+    needs: test-sast-sca
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+
+      # ✅ Télécharge le rapport JaCoCo généré par Job 1 (vrais tests avec MySQL)
+      - name: Download JaCoCo report
+        uses: actions/download-artifact@v4
+        with:
+          name: jacoco-report
+          path: target/site/jacoco/
+
+      # ✅ Compile le code source pour générer target/classes/
+      # -DskipTests : pas besoin de MySQL ici, on veut juste les classes compilées
+      - name: Compile sources
+        shell: powershell
+        run: .\mvnw.cmd -B clean compile "-DskipTests=true"
+
+      # ✅ Analyse SonarQube avec les classes compilées + rapport JaCoCo du Job 1
+      - name: SonarQube analysis
+        shell: powershell
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          .\mvnw.cmd -B sonar:sonar `
+            "-Dsonar.java.binaries=target/classes" `
+            "-Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml" `
+            "-Dsonar.host.url=$env:SONAR_HOST_URL" `
+            "-Dsonar.token=$env:SONAR_TOKEN"
+
+      - name: Quality Gate check
+        shell: powershell
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        run: |
+          $projectKey = "CMR_API_1"
+          $baseUrl = $env:SONAR_HOST_URL.TrimEnd('/')
+
+          $pair = "$($env:SONAR_TOKEN):"
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
+          $headers = @{ Authorization = "Basic $encoded" }
+
+          for ($i = 1; $i -le 30; $i++) {
+            try {
+              $resp = Invoke-RestMethod -Method Get `
+                -Uri "$baseUrl/api/qualitygates/project_status?projectKey=$projectKey" `
+                -Headers $headers
+
+              $status = $resp.projectStatus.status
+              Write-Host "Quality Gate (attempt $i/30): $status"
+
+              if ($status -eq "OK") { exit 0 }
+              if ($status -eq "ERROR") { exit 1 }
+            }
+            catch {
+              Write-Host "Waiting for SonarQube analysis result..."
+            }
+
+            Start-Sleep -Seconds 5
+          }
+
+          Write-Error "Quality Gate timeout"
+          exit 1
+
+  # ═══════════════════════════════════════════════════════════
+  # JOB 3 — Build image + Scan Trivy + Push Docker Hub
+  # ═══════════════════════════════════════════════════════════
+  build-scan-push:
+    name: Build image + Trivy + Push Docker Hub
+    runs-on: ubuntu-latest
+    needs: sonarqube-analysis
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+          cache: maven
+
+      - name: Make mvnw executable
+        run: chmod +x mvnw
+
+      - name: Build JAR
+        run: ./mvnw -B clean package -DskipTests
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/repo_images_cmr
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build Docker image (local, pour scan)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: cmr-api:ci-scan
+
+      - name: Prepare reports directory
+        run: mkdir -p reports
+
+      - name: Scan image - Trivy
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          image-ref: "cmr-api:ci-scan"
+          format: "table"
+          exit-code: "1"
+          severity: "CRITICAL,HIGH"
+          output: "reports/trivy-report.txt"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+
+      - name: Upload rapport Trivy
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-report
+          path: reports/trivy-report.txt
+          retention-days: 30
+
+
+  # ═══════════════════════════════════════════════════════════
+  # JOB 4 — Update image tag dans repo K8s (GitOps)
+  # ═══════════════════════════════════════════════════════════
+
+  update-k8s-manifest:
+    name: Update K8s image tag (GitOps)
+    runs-on: ubuntu-latest
+    needs: build-scan-push
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Clone repo-k8s
+        uses: actions/checkout@v4
+        with:
+          repository: achraf-77733/cmr_api_k8s
+          token: ${{ secrets.GH_TOKEN }}
+          path: repo-k8s
+
+      - name: Update image tag in api-deployment.yml
+        run: |
+            cd repo-k8s
+            SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
+            sed -i "s|image: ${{ secrets.DOCKERHUB_USERNAME }}/repo_images_cmr:.*|image: ${{ secrets.DOCKERHUB_USERNAME }}/repo_images_cmr:sha-${SHORT_SHA}|g" api-deployment.yml
+            echo "✅ Image tag updated to sha-${SHORT_SHA}"
+            cat api-deployment.yml | grep image
+
+      - name: Commit and push
+        run: |
+            cd repo-k8s
+            git config user.email "github-actions@github.com"
+            git config user.name "GitHub Actions"
+            git add api-deployment.yml
+            git diff --staged --quiet || git commit -m "ci: update image tag to sha-${{ github.sha }}"
+            git push
+          
+
+    # ═══════════════════════════════════════════════════════════
+    # JOB 5 — DAST — Pentest Engine (self-hosted Windows)
+    # ═══════════════════════════════════════════════════════════
+
+  dast-pentest:
+    name: DAST — Pentest Engine CMR
+    runs-on: [self-hosted, windows]
+    needs: update-k8s-manifest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name : checkout pentest engine
+        uses: actions/checkout@v4
+        with:
+          repository: achraf-77733/pentest_engin
+          token: ${{ secrets.GH_TOKEN }}
+          path: pentest-engine
+
+      - name: Wait for ArgoCD sync
+        shell: powershell
+        run: |
+          Write-Host "Attente du déploiement ArgoCD (60s)..."
+          Start-Sleep -Seconds 60
+          kubectl rollout status deployment/api-deployment -n cmr-api --timeout=120s
+          Write-Host "API prête ✅"
+
+      - name: Build pentest image
+        shell: powershell
+        run: |
+          cd pentest-engine
+          docker build -t pentest-engine:latest .
+          Write-Host "Image buildée ✅"
+
+      - name: Run pentest engine
+        shell: powershell
+        run: | 
+          $reportsPath = "$PWD\pentest-engine\reports"
+          New-Item -ItemType Directory -Force -Path $reportsPath
+          docker run --rm `
+            --network host `
+            -v "${reportsPath}:/app/reports" `
+            pentest-engine:latest
+
+      - name: Upload rapport pentest
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pentest-report
+          path: pentest-engine/reports/
+          retention-days: 30
+
