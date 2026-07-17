@@ -181,5 +181,4 @@ Ingénieur en informatique
 
 Spécialisation : DevSecOps, Cloud et Cybersécurité
 
-- LinkedIn : votre profil LinkedIn
-- GitHub : votre profil GitHub
+- LinkedIn : achraf bouaouich
